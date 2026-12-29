@@ -118,13 +118,22 @@ func TestClaudeStrictPreflightDoesNotClaim(t *testing.T) {
 	claudeRoomWait = 40 * time.Millisecond
 	t.Cleanup(func() { claudeRoomWait = old })
 	r := withClaudeAttempt(httptest.NewRequest("POST", "/v1/messages", nil))
+	candidate := h.p
 	ask := func(body string) int {
-		code, _ := h.s.serveClaudeSubscription(httptest.NewRecorder(), r, provider.Anthropic, h.p, "claude-sonnet-5", []byte(body), &Usage{})
+		code, _ := h.s.serveClaudeSubscription(httptest.NewRecorder(), r, provider.Anthropic, candidate, "claude-sonnet-5", []byte(body), &Usage{})
 		return code
 	}
 	const body = `{"model":"claude-sonnet-5","max_tokens":40,"messages":[{"role":"user","content":"hello"}]}`
 	if ask(strings.Replace(body, `"hello"`, `[{"type":"image","source":{"type":"url","url":"http://127.0.0.1:1/image.png"}}]`, 1)) != 400 || claudeTry(r.Context()).started.Load() {
 		t.Fatal("image preflight claimed turn")
+	}
+	// TestMain disables Claude downloads. No executable is started.
+	find := claudeFind
+	claudeFind = func() string { return "" }
+	missing := ask(body)
+	claudeFind = find
+	if missing != 503 || claudeTry(r.Context()).started.Load() {
+		t.Fatalf("missing CLI claimed turn: %d", missing)
 	}
 	release, err := claudeRoom.take(t.Context(), "test")
 	if err != nil {
@@ -135,7 +144,10 @@ func TestClaudeStrictPreflightDoesNotClaim(t *testing.T) {
 	if code != 503 || claudeTry(r.Context()).started.Load() {
 		t.Fatalf("capacity preflight %d", code)
 	}
-	if ask(body) != 200 || ask(body) != 400 || helperStarts(path) != 1 {
+	candidate.Account = &provider.Account{Agent: "claude", User: "second"}
+	first := ask(body)
+	candidate = h.p
+	if first != 200 || ask(body) != 400 || helperStarts(path) != 1 {
 		t.Fatal("preflight must leave one launch available")
 	}
 }
