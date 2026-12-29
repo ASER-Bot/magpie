@@ -198,6 +198,10 @@ func keptRuns(s *Server, want int, within time.Duration) int {
 // kept.
 func TestClaudeParkedRunsAreBounded(t *testing.T) {
 	fakeClaudeCalling(t)
+	// Test the parked queue in isolation. A 2 GiB cgroup admits only
+	// 14 runs, so the independent global limit evicts before parkedMost.
+	// TestClaudeRoomLetsALeadWaitingOnSubagentsGo exercises that limit.
+	freshRoom(t, parkedMost+3)
 	longest := parkLongest
 	parkLongest = 0
 	t.Cleanup(func() { parkLongest = longest })
