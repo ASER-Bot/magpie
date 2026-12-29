@@ -1,0 +1,89 @@
+name: Personal Claude candidate
+on:
+  schedule:
+    - cron: '21 5 * * *'
+  workflow_dispatch:
+    inputs:
+      merge_main:
+        description: Test a temporary upstream/main merge
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: personal-candidate
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'ASER-Bot/magpie' && github.ref == 'refs/heads/personal'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.tree.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record release and try the merge without pushing
+        id: tree
+        env:
+          MERGE: ${{ github.event_name == 'schedule' || inputs.merge_main }}
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/yetone/magpie.git
+          git fetch --no-tags upstream main
+          release=$(curl -fsSL https://api.github.com/repos/yetone/magpie/releases/latest | jq -er .tag_name)
+          echo "Release $release / upstream $(git rev-parse upstream/main) / personal $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$MERGE" == true ]]; then
+            git -c user.name=CI -c user.email=ci@localhost merge --no-commit --no-ff upstream/main || {
+              git diff --name-only --diff-filter=U >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            }
+          fi
+          tag="candidate-$(git write-tree)-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Tree candidate $tag (linux/amd64)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Bridge regressions
+        run: |
+          go test -tags nogui -race -timeout 25m ./internal/gateway -run 'TestClaude|TestCompactedConversation|TestTurnSentAgain|TestHungRSS'
+          go test -tags nogui -timeout 15m ./internal/claudetui ./internal/tuidrive ./internal/settings ./internal/settingsapi
+      - name: Build the tested tree without registry credentials
+        env:
+          TAG: ${{ steps.tree.outputs.tag }}
+        run: |
+          git archive "$(git write-tree)" | docker build --build-arg VERSION="$TAG" -t "local:$TAG" -
+          docker save "local:$TAG" | gzip > "$RUNNER_TEMP/candidate.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate.tar.gz
+          retention-days: 3
+      - if: failure()
+        run: echo 'Candidate blocked. Review the failing step and conflict paths above. No refs changed.' >> "$GITHUB_STEP_SUMMARY"
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+      - name: Publish only the versioned candidate
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^candidate-[0-9a-f]{40}-[0-9]+-[0-9]+$ ]]
+          docker load -i candidate.tar.gz
+          image="ghcr.io/aser-bot/magpie-personal:$TAG"
+          docker tag "local:$TAG" "$image"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
+          echo "$image" >> "$GITHUB_STEP_SUMMARY"
