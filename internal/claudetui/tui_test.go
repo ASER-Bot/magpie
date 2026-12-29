@@ -686,6 +686,10 @@ func fakeClaude(args []string) {
 				continue
 			}
 		}
+		if d, err := time.ParseDuration(os.Getenv("FAKE_BUSY_DELAY")); err == nil {
+			fmt.Print("\r\nSlithering… (19s)\r\n" + strings.Repeat("─", 80) + "\r\nmanual mode on · esc to interrupt\r\n")
+			time.Sleep(d)
+		}
 		asTyped := line // what the transcript records, as Claude Code does (fakeUserRow)
 		typed.Reset()
 		drawn.Reset()
@@ -853,6 +857,7 @@ func startShim(t *testing.T, env []string, pargs []string, lines []string, want 
 	got := make(chan map[string]any)
 	go func() {
 		sc := bufio.NewScanner(stdout)
+		sc.Buffer(nil, 4<<20) // echo a 1 MiB test turn
 		for sc.Scan() {
 			var m map[string]any
 			_ = json.Unmarshal(sc.Bytes(), &m)

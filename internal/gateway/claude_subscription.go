@@ -2218,6 +2218,9 @@ func (c claudeCLI) tuiCommand(ctx context.Context, args ...string) (*exec.Cmd, e
 // tuiEnv is env with what the helper is told: how to run Claude Code in
 // WSL.
 func (c claudeCLI) tuiEnv(env []string, configDir string) []string {
+	if strictInteractiveClaude() {
+		env = append(env, claudetui.SingleEnterEnv+"=1")
+	}
 	if c.wsl != nil {
 		env = append(env, claudetui.WSLEnv+"="+c.tuiWSL(configDir))
 	}

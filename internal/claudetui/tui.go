@@ -281,6 +281,10 @@ func (s *shim) end() {
 func (s *shim) say(w io.Writer, why string) {
 	var b strings.Builder
 	b.WriteString("claude-tui: " + why + "\n")
+	if os.Getenv(SingleEnterEnv) == "1" {
+		_, _ = io.WriteString(w, b.String())
+		return
+	}
 	for _, r := range s.Rows() {
 		b.WriteString("claude-tui: screen| " + r + "\n")
 	}
@@ -457,7 +461,7 @@ func (s *shim) late(d time.Duration) string {
 		// why (Undrawn), and holds no one's words
 		return why + ": " + s.LastScreen()
 	}
-	if st := s.status(); st != "" {
+	if st := s.diagnosticStatus(); st != "" {
 		why += "; under the prompt: " + st
 	}
 	return why
@@ -1547,6 +1551,19 @@ func typedSplit(ps []string) (head []string, middle string, tail []string) {
 	if t == h {
 		return ps, "", nil
 	}
+	// A paste wrapper puts space on both sides. Never split a word
+	// across that boundary: the transcript would differ from the input.
+	if os.Getenv(SingleEnterEnv) == "1" {
+		boundary := func(i int) bool {
+			return strings.ContainsAny(ps[i-1][len(ps[i-1])-1:], " \t\n") || strings.ContainsAny(ps[i][:1], " \t\n")
+		}
+		for h > 0 && !boundary(h) {
+			h--
+		}
+		for t < len(ps) && !boundary(t) {
+			t++
+		}
+	}
 	return ps[:h], unnamed(strings.Join(ps[h:t], "")), ps[t:]
 }
 
@@ -1660,9 +1677,14 @@ func (s *shim) send(pieces []piece) error {
 	}
 	time.Sleep(150 * time.Millisecond)
 	tries, start := sentTries(pasted.Len()), time.Now()
+	single := os.Getenv(SingleEnterEnv) == "1"
+	enters := 0
 	for try := 0; try < tries; try++ {
-		if _, err := io.WriteString(s.Term, "\r"); err != nil {
-			return err
+		if !single || try == 0 {
+			if _, err := io.WriteString(s.Term, "\r"); err != nil {
+				return err
+			}
+			enters++
 		}
 		by := time.After(sentWait)
 		for {
@@ -1676,14 +1698,22 @@ func (s *shim) send(pieces []piece) error {
 			case <-s.rowsCh:
 				continue
 			case <-by:
+				// A redraw is not evidence of delivery. Give a busy
+				// terminal one extra window for the transcript to catch up.
+				if single && try == tries-1 && tries == sentTries(pasted.Len()) && strings.Contains(strings.ToLower(s.status()), "esc to interrupt") {
+					tries += sentTries(pasted.Len())
+				}
 			case <-s.Exited():
-				return &messageUntaken{size: pasted.Len(), enters: try + 1, waited: time.Since(start), ended: true, exit: s.Exit()}
+				return &messageUntaken{size: pasted.Len(), enters: enters, waited: time.Since(start), ended: true, exit: s.Exit()}
 			}
 			break
 		}
 	}
-	return &messageUntaken{size: pasted.Len(), enters: tries, waited: time.Since(start), status: s.status()}
+	return &messageUntaken{size: pasted.Len(), enters: enters, waited: time.Since(start), status: s.diagnosticStatus()}
 }
+
+// SingleEnterEnv asks the helper to await evidence after one submit.
+const SingleEnterEnv = "MAGPIE_CLAUDE_SINGLE_ENTER"
 
 // sentTries is how many Enters send presses, sentWait apart, before a
 // message of n bytes is taken as not sent: 15 (45s) and one more for
