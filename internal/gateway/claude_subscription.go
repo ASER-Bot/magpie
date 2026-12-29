@@ -5202,7 +5202,7 @@ func runTTLForAccount(req *Request, env []string, user string) string {
 	if claudeForced5m(env) {
 		return "5m"
 	}
-	if req != nil && claudeAgentSummaryMode() == "5m" && agentSummaryReq(req) {
+	if req != nil && claudeAgentSummaryMode() == "5m" && claudeAgentSummaryAsk(req) {
 		return "5m"
 	}
 	if req != nil {
@@ -9580,6 +9580,10 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	}
 	if name == "Claude Code" {
 		req.historyBytes = len(body)
+		if err := req.checkClaudeAgentSummaryBlocked(); err != nil {
+			w.Header().Set("X-Should-Retry", "false")
+			return refuse(400, name+": "+err.Error()), err.Error()
+		}
 		if strict {
 			req.claudeTry = claudeTry(r.Context())
 			if req.claudeTry == nil {

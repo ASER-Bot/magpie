@@ -8,12 +8,14 @@ import (
 	"strings"
 )
 
-// claudeAgentSummaryMode controls how Claude Code's inferred sub-agent
-// progress summaries ("Describe your ... in 3-5 words") behave when no
-// live run or session branch matches:
+// claudeAgentSummaryMode controls how Claude Code's sub-agent progress
+// summaries behave:
 //   - "": upstream default
 //   - "branch_only": reuse a live/shelved/branched session; reject cold
 //     multi-turn history starts before taking a room slot
+//   - "block_all": reject all agent progress summaries (full-context
+//     live/branched/cold and short notes-only) before matching or claiming
+//     a room slot
 //   - "5m": allow cold starts but force 5m cache TTL instead of 1h
 func claudeAgentSummaryMode() string {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("MAGPIE_CLAUDE_AGENT_SUMMARY"))) {
@@ -21,13 +23,58 @@ func claudeAgentSummaryMode() string {
 		return ""
 	case "5m":
 		return "5m"
+	case "block_all", "block-all", "block", "off", "deny", "all":
+		return "block_all"
 	default:
 		return "branch_only"
 	}
 }
 
+const claudeShortSummarySystemPrefix = "You write a 3-5 word progress label for a background agent"
+
+// claudeAgentSummaryAsk matches both Claude Code's full-context progress
+// summary fork ("Describe your ... in 3-5 words") and its short notes-only
+// progress summary ("Describe the agent's most recent action in 3-5 words"
+// paired with the built-in progress-label system prompt).
+func claudeAgentSummaryAsk(req *Request) bool {
+	if req == nil {
+		return false
+	}
+	if agentSummaryReq(req) {
+		return true
+	}
+	if len(req.Tools) > 0 || len(req.Messages) == 0 {
+		return false
+	}
+	if !strings.HasPrefix(strings.TrimSpace(req.System), claudeShortSummarySystemPrefix) {
+		return false
+	}
+	last := req.Messages[len(req.Messages)-1]
+	if last.Role != "user" || len(last.Parts) == 0 {
+		return false
+	}
+	for i := len(last.Parts) - 1; i >= 0; i-- {
+		if last.Parts[i].Kind == Text {
+			return strings.Contains(last.Parts[i].Text, "Describe the agent's most recent action in 3-5 words")
+		}
+	}
+	return false
+}
+
+func (r *Request) checkClaudeAgentSummaryBlocked() error {
+	if claudeAgentSummaryMode() != "block_all" || !claudeAgentSummaryAsk(r) {
+		return nil
+	}
+	log.Printf("claude_policy event=history reason=agent_summary_blocked messages=%d images=%d request_bytes=%d uncertain=false blocked=true", len(r.Messages), countImages(r.Messages), r.historyBytes)
+	return claudeStop("agent summary blocked")
+}
+
 func (r *Request) checkClaudeAgentSummaryCold() error {
-	if claudeAgentSummaryMode() != "branch_only" || !agentSummaryReq(r) || !hasReply(r.Messages) {
+	mode := claudeAgentSummaryMode()
+	if mode == "block_all" {
+		return r.checkClaudeAgentSummaryBlocked()
+	}
+	if mode != "branch_only" || !agentSummaryReq(r) || !hasReply(r.Messages) {
 		return nil
 	}
 	log.Printf("claude_policy event=history reason=agent_summary_cold messages=%d images=%d request_bytes=%d uncertain=false blocked=true", len(r.Messages), countImages(r.Messages), r.historyBytes)

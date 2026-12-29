@@ -17,7 +17,7 @@
 }
 ```
 
-> 说明：`claudeRunsMost: 3` 适用于**已释放宿主机大内存占用进程**（可用物理内存 ≥ 1.4 GiB）的 2 vCPU / 2 GiB VPS；生产环境 815 次实测显示官方 Claude Code 2.1.337 单棵进程树 RSS 为 `p50=351 / p90=402 / p99=436 / max=445 MiB`（0% 超过 512 MiB，18% 超过 384 MiB）。若宿主机还有其他常驻进程导致可用内存不足 1.2 GiB，请退回 `"claudeRunsMost": 2` 并把 `IDLE_COUNT` 降为 `"1"`。
+> 说明：`claudeRunsMost: 3` 适用于**已释放宿主机大内存占用进程**（可用物理内存 ≥ 1.4 GiB）的 2 vCPU / 2 GiB VPS；生产环境实测 3 棵 Opus 5.6 并发满载时容器总内存仅 ~662 MiB（因共享只读页），宿主机仍余 ~850 MiB 物理内存且 Swap 零新增。若单窗口常开 3+ 子代理并伴随压缩，可进一步调到 `"claudeRunsMost": 4`（保持 `IDLE_COUNT: "2"`）。若宿主机还有其他常驻进程导致可用内存不足 1.2 GiB，请退回 `"claudeRunsMost": 2` 并把 `IDLE_COUNT` 降为 `"1"`。
 
 下列为供 Compose 服务使用的片段。环境变量仅由本机进程读取，修改后重新创建该服务，GUI 中不会出现新开关。原生 CLI 下载与 Magpie 自更新是两件事，先在隔离环境确认所需 CLI 已就绪。
 
@@ -25,7 +25,7 @@
 environment:
   MAGPIE_CLAUDE_STRICT_INTERACTIVE: "1"
   MAGPIE_CLAUDE_BLOCK_RECOVERY_REPLAY: "1"
-  MAGPIE_CLAUDE_AGENT_SUMMARY: "branch_only"
+  MAGPIE_CLAUDE_AGENT_SUMMARY: "block_all"
   MAGPIE_CLAUDE_TUI_READY: "75s"
   MAGPIE_CLAUDE_PRINT_INIT: "30s"
   MAGPIE_CLAUDE_IDLE_COUNT: "2"
@@ -39,7 +39,7 @@ environment:
 |---|---|---|
 | STRICT_INTERACTIVE | 关 | 1 开。空、0、false 关闭，其他非空值从严处理。要求上游交互模式可用。拒绝所有订阅 Print 命令，包括后台 /usage，额度面板可能失去主动刷新。禁用依赖 Print 的手动缓存标记优化，普通交互用 CLI 自己的缓存。需要 Print 才能返回的安全检查报错。每批输入仅一次 Enter，吞键会明确失败。 |
 | BLOCK_RECOVERY_REPLAY | 关 | 1 开，严格模式隐含开启。已匹配的运行、保存记录或恢复初始化失败时停止，不自动回填。可单独启用，单独使用仍允许上游模式切换。 |
-| AGENT_SUMMARY | 沿用上游 | 控制 `agent_summary_inferred`（"Describe your … in 3-5 words"）未命中活会话/切片时的行为。`branch_only`（及无法识别的非空值从严）只放行活会话/存档/切片复用，拒绝冷启多轮历史（返回 400 + `X-Should-Retry: false`，在占用 `claudeRoom` 之前直接拦截，避免为进度条文字写入大量 1h 缓存和抢槽）；`5m` 允许冷启但强制使用 5m 缓存 TTL；空/`0`/`false`/`default`/`allow` 关闭。 |
+| AGENT_SUMMARY | 沿用上游 | 控制子代理进度摘要请求（包括 full 模式 `"Describe your … in 3-5 words"` 与 short 单消息 `"Describe the agent's most recent action in 3-5 words"`）。`block_all`（别名 `block`/`off`/`deny`/`all`）在匹配活会话、分支或占用 `claudeRoom` 之前直接拦截全部进度摘要（返回 400 + `X-Should-Retry: false`，实测官方 Claude Code 2.1.337 TUI 静默吞掉、不报错不中断，仅保持子代理原始描述），彻底消除摘要抢槽、分支新起进程与 1h 缓存写入；`branch_only`（及无法识别的非空值从严）放行活会话/存档/分支复用，仅拦截多轮冷启动；`5m` 允许冷启但强制使用 5m 缓存 TTL；空/`0`/`false`/`default`/`allow` 关闭。 |
 | MAX_HISTORY_BYTES | 未设，无上限 | 可选十进制整数。对带 assistant 历史、需要冷启动的请求，按桥接收到的整个请求体字节数限制，超过才拒绝。0 拒绝所有此类历史，非法值从严拒绝。含工具定义、base64，URL 仅计 URL，无法代表 token 数。不会截断。 |
 | TUI_READY | 45s | 只允许延长到 5m，提示符及 MCP listed 共用该窗口，外层 initialize 再加 20s。父请求自己的截止时间仍有效。 |
 | PRINT_INIT | 10s | 只延长 Print 的 initialize，最大 5m，含 --resume，严格模式不启动 Print。其他控制请求仍为 10s。 |

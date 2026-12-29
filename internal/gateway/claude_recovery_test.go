@@ -105,6 +105,12 @@ func TestClaudeAgentSummaryPolicy(t *testing.T) {
 		"allow":       "",
 		"5m":          "5m",
 		"5M":          "5m",
+		"block_all":   "block_all",
+		"block-all":   "block_all",
+		"block":       "block_all",
+		"off":         "block_all",
+		"deny":        "block_all",
+		"all":         "block_all",
 		"branch_only": "branch_only",
 		"branch-only": "branch_only",
 		"typo":        "branch_only",
@@ -182,6 +188,73 @@ func TestClaudeAgentSummaryPolicy(t *testing.T) {
 		code, msg = h.s.serveClaudeSubscription(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/messages", nil), provider.Anthropic, h.p, "claude-sonnet-5", []byte(liveSummaryBody), &Usage{})
 		if code != 200 || len(h.runs()) != before {
 			t.Fatalf("live summary reuse failed: code=%d msg=%q starts=%d", code, msg, len(h.runs())-before)
+		}
+	})
+
+	t.Run("block_all_blocks_live_branched_cold_and_short_without_touching_live_run", func(t *testing.T) {
+		logs := keepLog(t)
+		t.Setenv("MAGPIE_CLAUDE_AGENT_SUMMARY", "block_all")
+		t.Setenv("MAGPIE_CLAUDE_STATS", "1")
+		h := newResumeHarness(t)
+		// Establish one live idle run for "rules A" with ("task" -> "ok").
+		h.ask("rules A", "task")
+		before := len(h.runs())
+
+		// Fill claudeRoom completely so any attempt to take a slot or branch would fail/503.
+		freshRoom(t, 1)
+		oldWait := claudeRoomWait
+		claudeRoomWait = 50 * time.Millisecond
+		t.Cleanup(func() { claudeRoomWait = oldWait })
+		release, err := claudeRoom.take(t.Context(), "busy parent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		released := false
+		releaseOnce := func() {
+			if !released {
+				released = true
+				release(false)
+			}
+		}
+		defer releaseOnce()
+
+		liveSummaryBody := `{"model":"claude-sonnet-5","max_tokens":100,"system":"rules A","tools":[{"name":"read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"task"},{"role":"assistant","content":"ok"},{"role":"user","content":"Describe your most recent action in 3-5 words."}]}`
+		shortSummaryBody := `{"model":"claude-haiku-5-5","max_tokens":100,"system":"You write a 3-5 word progress label for a background agent, from short notes about what it is doing.","messages":[{"role":"user","content":"<task>\ncheck logs\n</task>\nDescribe the agent's most recent action in 3-5 words using present tense (-ing)."}]}`
+
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"live_full_summary", liveSummaryBody},
+			{"cold_full_summary", coldSummaryBody},
+			{"short_notes_summary", shortSummaryBody},
+		} {
+			w := httptest.NewRecorder()
+			code, msg := h.s.serveClaudeSubscription(w, httptest.NewRequest("POST", "/v1/messages", nil), provider.Anthropic, h.p, "claude-sonnet-5", []byte(tc.body), &Usage{})
+			if code != 400 || !strings.Contains(msg, "agent summary blocked") || w.Header().Get("X-Should-Retry") != "false" {
+				t.Fatalf("%s: code=%d retry=%q msg=%q", tc.name, code, w.Header().Get("X-Should-Retry"), msg)
+			}
+			if len(h.runs()) != before {
+				t.Fatalf("%s started a CLI: before=%d after=%d", tc.name, before, len(h.runs()))
+			}
+		}
+		if !strings.Contains(logs.String(), "claude_policy event=history reason=agent_summary_blocked") {
+			t.Fatalf("missing block_all policy log: %s", logs.String())
+		}
+
+		// The existing live idle run must remain intact and still serve normal turns.
+		liveNormalBody := `{"model":"claude-sonnet-5","max_tokens":100,"system":"rules A","tools":[{"name":"read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"task"},{"role":"assistant","content":"ok"},{"role":"user","content":"continue work"}]}`
+		code, msg := h.s.serveClaudeSubscription(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/messages", nil), provider.Anthropic, h.p, "claude-sonnet-5", []byte(liveNormalBody), &Usage{})
+		if code != 200 || len(h.runs()) != before {
+			t.Fatalf("live normal turn after block_all failed: code=%d msg=%q starts=%d", code, msg, len(h.runs())-before)
+		}
+
+		// A normal toolless message whose system prompt is unrelated must not be blocked.
+		releaseOnce()
+		normalOneOff := `{"model":"claude-haiku-5-5","max_tokens":100,"system":"You are helpful.","messages":[{"role":"user","content":"Describe the agent's most recent action in 3-5 words"}]}`
+		code, msg = h.s.serveClaudeSubscription(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/messages", nil), provider.Anthropic, h.p, "claude-haiku-5-5", []byte(normalOneOff), &Usage{})
+		if code != 200 {
+			t.Fatalf("unrelated user turn wrongly blocked: code=%d msg=%q", code, msg)
 		}
 	})
 
