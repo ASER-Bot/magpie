@@ -70,6 +70,7 @@ func TestClaudeProtectedShelfFailures(t *testing.T) {
 			case "shelf_cut_failed":
 				delete(b.shelf, key)
 				s.key = "side"
+				s.loose = nil // bypass rewritten-turn matching and exercise cutBehind
 				s.behind = key
 				s.behindLine = "absent"
 				b.shelf[s.key] = s
