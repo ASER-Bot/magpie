@@ -1138,7 +1138,14 @@ var imageTypes = map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "i
 
 // userPieces is a user message as it is pasted: its text blocks one after
 // another, an image block written to a file of its own.
-func (s *shim) userPieces(raw json.RawMessage) ([]piece, error) {
+func (s *shim) userPieces(raw json.RawMessage) (_ []piece, err error) {
+	// A later malformed block can reject a message after earlier images
+	// were written. That path never reaches send's cleanup.
+	defer func() {
+		if err != nil {
+			s.dropImages()
+		}
+	}()
 	var str string
 	if json.Unmarshal(raw, &str) == nil {
 		return []piece{{text: str}}, nil
