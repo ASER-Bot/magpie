@@ -36,12 +36,14 @@ func TestClaudeRecoveryDoesNotReissue(t *testing.T) {
 
 func TestClaudeProtectedCacheTransition(t *testing.T) {
 	t.Setenv("MAGPIE_CLAUDE_BLOCK_RECOVERY_REPLAY", "1")
-	TestClaudeClientCachePrefixRestart(t)
+	checkClaudeClientCachePrefixRestart(t)
 }
+
 func TestClaudeProtectedShelfFailures(t *testing.T) {
 	t.Setenv("MAGPIE_CLAUDE_BLOCK_RECOVERY_REPLAY", "1")
-	for _, kind := range []string{"session_missing", "shelf_write_incomplete", "shelf_cut_failed"} {
+	for _, kind := range []string{"session_missing", "shelf_write_incomplete", "shelf_cut_failed", "session_directory_changed"} {
 		t.Run(kind, func(t *testing.T) {
+			logs := keepLog(t)
 			h := newResumeHarness(t)
 			h.ask("s", "one")
 			b := h.s.subscription
@@ -61,6 +63,9 @@ func TestClaudeProtectedShelfFailures(t *testing.T) {
 			r.idleKey = ""
 			s := b.shelf[key]
 			switch kind {
+			case "session_directory_changed":
+				// The file is still available, but the lookup paths changed.
+				s.sessions = append(s.sessions, t.TempDir())
 			case "session_missing":
 				s.session = "absent"
 			case "shelf_write_incomplete":
@@ -78,6 +83,12 @@ func TestClaudeProtectedShelfFailures(t *testing.T) {
 			b.mu.Unlock()
 			<-r.abort()
 			code, msg := h.askCode("s", "one", "two")
+			if kind == "session_directory_changed" {
+				if code != 200 || len(h.runs()) != 2 || !strings.Contains(logs.String(), "event=context_changed reason="+kind) {
+					t.Fatalf("status %d reason %.160s starts %d", code, msg, len(h.runs()))
+				}
+				return
+			}
 			if code != 400 || !strings.Contains(msg, kind) || len(h.runs()) != 1 {
 				t.Fatalf("status %d reason %.160s starts %d", code, msg, len(h.runs()))
 			}

@@ -319,6 +319,10 @@ func TestClaudeClientCacheIdentity(t *testing.T) {
 }
 
 func TestClaudeClientCachePrefixRestart(t *testing.T) {
+	checkClaudeClientCachePrefixRestart(t)
+}
+
+func checkClaudeClientCachePrefixRestart(t *testing.T) {
 	for _, shelved := range []bool{false, true} {
 		t.Run(fmt.Sprintf("shelved_%t", shelved), func(t *testing.T) {
 			h := newResumeHarness(t)
