@@ -1161,6 +1161,9 @@ func (b *subscriptionBridge) start(ctx context.Context, req *Request, model, con
 	var refused *cliSchemaRefused
 	var tui *tuiRefusal
 	if err != nil && (from != nil || req.replayed) && !errors.As(err, &full) && !errors.As(err, &missing) && !errors.As(err, &refused) && !errors.As(err, &tui) && ctx.Err() == nil {
+		if e := req.checkClaudeReplay("resume_failed", req.resumeUncertain); e != nil {
+			return nil, nil, e
+		}
 		log.Printf("claude: Claude Code could not go on from the conversation's saved session (%v); a new one is told the whole conversation", err)
 		req.branch, req.told = nil, true
 		return b.startTrusted(ctx, req, model, configDir, owner, nil)
@@ -1222,6 +1225,9 @@ func (b *subscriptionBridge) untrustedHere(req *Request, binary claudeCLI, confi
 
 // startRun is start's Claude Code, from the saved session from when set.
 func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, configDir, owner string, from *savedSession) (*subscriptionRun, <-chan Event, error) {
+	if from != nil {
+		req.recovery = "saved_unavailable"
+	}
 	if from != nil && from.unpasted {
 		// a branch of a claude -p run started for a message the
 		// interactive mode didn't take goes on as -p, as the run's next
@@ -1415,6 +1421,12 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		req.appendPrompt = from.appended && !req.leanPrompt && req.clientCache == nil
 	} else {
 		req.appendPrompt = appendsPrompt(req, binary)
+	}
+	if from == nil && !req.told && (req.recovery != "" || hasReply(req.Messages)) {
+		if e := req.checkClaudeReplay(req.recovery, req.resumeUncertain); e != nil {
+			cleanup()
+			return nil, nil, e
+		}
 	}
 	req.replayed = false
 	if from == nil {
@@ -1763,6 +1775,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 	line, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": words.content(prompt)}})
 	if err := run.tell(line); err != nil {
 		run.abort()
+		req.resumeUncertain = true
 		if strictInteractiveClaude() {
 			return nil, nil, claudeStop("initial write uncertain")
 		}
@@ -2390,6 +2403,7 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 	if run == nil {
 		return nil, nil
 	}
+	req.recovery = "live_unavailable"
 	if !run.tui && strictInteractiveClaude() {
 		run.abortFor("strict interactive")
 		return nil, nil
@@ -3573,6 +3587,7 @@ func (b *subscriptionBridge) unshelve(req *Request, owner string) *savedSession 
 	if s == nil {
 		return nil
 	}
+	req.recovery = "shelf_unavailable"
 	s.timer.Stop()
 	if s.written != nil {
 		// a one-off's run is still writing its reply's line (#10125)
@@ -9243,6 +9258,10 @@ func (s *Server) serveClaudeSubscription(w http.ResponseWriter, r *http.Request,
 		}
 		// what would have been resumed is replayed, as before the wait: a
 		// turn is not refused for the gateway it was handed over from
+		if blockClaudeRecovery() {
+			msg := claudeStop("handover unavailable").Error()
+			return writeError(w, from, 400, msg), msg
+		}
 		log.Printf("claude: going on without the previous gateway's saved sessions: %v", err)
 	}
 	owner := p.ID
@@ -9269,7 +9288,7 @@ func (s *Server) serveClaudeSubscription(w http.ResponseWriter, r *http.Request,
 		}
 		// a run let go past idleMost left its session for this turn, or
 		// the run whose calls another request answered first has it
-		if req.resumeUncertain && strictInteractiveClaude() {
+		if req.resumeUncertain && blockClaudeRecovery() {
 			return nil, nil, claudeStop("resume write uncertain")
 		}
 		from := s.subscription.unshelve(req, owner)
@@ -9482,6 +9501,9 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	req, err := bridgeRequest(r, from, name, body)
 	if err != nil {
 		return refuse(400, err.Error()), err.Error()
+	}
+	if name == "Claude Code" {
+		req.historyBytes = len(body)
 	}
 	// output_config's effort is the level the CLI thinks at (--effort), which
 	// works whatever the turn thinks: taken also when the request asks no
@@ -9795,7 +9817,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 			// one is told the whole conversation, and the log, and what a
 			// later request is told of it (whyLost), say why
 			run.abortFor(err.Error())
-			if strict {
+			if name == "Claude Code" && blockClaudeRecovery() {
 				msg := claudeStop("tool continuation uncertain").Error()
 				return refuse(400, msg), msg
 			}
