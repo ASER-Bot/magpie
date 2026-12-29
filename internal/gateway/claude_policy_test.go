@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"github.com/yetone/magpie/internal/provider"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -51,5 +52,33 @@ func TestClaudeStrictNoPrint(t *testing.T) {
 	ctx := withClaudeAttempt(httptest.NewRequest("POST", "/", nil)).Context()
 	if repeatedClaude(ctx) || !repeatedClaude(ctx) {
 		t.Fatal("attempt guard")
+	}
+}
+
+func TestClaudeStrictActiveRetry(t *testing.T) {
+	t.Setenv(strictEnv, "1")
+	h := newBusyRetryHarness(t, "interactive")
+	first := h.ask("[" + rmsg("user", "first") + "]")
+	conv := "[" + rmsg("user", "first") + "," + rmsg("assistant", first) + "," + rmsg("user", "and run the tests") + "]"
+	previous := h.heard()
+	done := h.send(conv)
+	t.Cleanup(func() { h.s.subscription.abortAll(); <-done })
+	eventually(t, "busy turn", func() bool { return strings.Contains(h.read(), "and run the tests") && h.heard() != previous })
+	code, msg := h.s.serveClaudeSubscription(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/messages", nil), provider.Anthropic, h.p, "claude-sonnet-5", []byte(h.body(conv)), &Usage{})
+	if code != 400 || !strings.Contains(msg, "in flight") || len(h.toldBy()) != 1 {
+		t.Fatalf("code %d msg %.180s runs %d", code, msg, len(h.toldBy()))
+	}
+}
+func TestClaudeStrictLostAnswer(t *testing.T) {
+	t.Setenv(strictEnv, "1")
+	w := httptest.NewRecorder()
+	if code, msg := claudeReplyFailure(w, "Claude Code", 502, "private"); code != 400 || strings.Contains(msg, "private") || retryable(code, []byte(msg)) {
+		t.Fatal(code, msg)
+	}
+	if code, _ := claudeReplyFailure(w, "Claude Code", 429, "limit"); code != 429 || w.Header().Get("X-Should-Retry") != "false" {
+		t.Fatal(code)
+	}
+	if code, _ := claudeReplyFailure(w, "other", 502, ""); code != 502 {
+		t.Fatal(code)
 	}
 }

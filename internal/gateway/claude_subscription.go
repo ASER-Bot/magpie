@@ -3916,7 +3916,8 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
 	if req.clientCache != nil {
 		return nil
 	}
-	if key, _ := nextTurn(req, owner); key == "" {
+	key, _ := nextTurn(req, owner)
+	if key == "" {
 		return nil
 	}
 	b.loadShelf()
@@ -3962,6 +3963,15 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
 		backKey := run.backKey
 		started := run.started
 		run.mu.Unlock()
+		// Check the owner, full previous turn key (system, model, tools),
+		// and exact history. A sibling doing different work must still start.
+		if busy && !gone && key == backKey && strictInteractiveClaude() {
+			if found != nil {
+				found.discard()
+			}
+			req.resumeUncertain = true
+			return nil
+		}
 		if !busy || sid == "" || backLine == "" && backMsg == "" || len(sessions) == 0 {
 			continue
 		}
@@ -9333,6 +9343,9 @@ func (s *Server) serveClaudeSubscription(w http.ResponseWriter, r *http.Request,
 			// before the turn, and the retry's run reads the history from
 			// the cache, told only the turn
 			from = s.subscription.retryBranch(req, owner)
+			if req.resumeUncertain && strictInteractiveClaude() {
+				return nil, nil, claudeStop("matching turn is still in flight")
+			}
 		}
 		if from == nil {
 			// a new turn after a reply its run went on from with another
@@ -10152,7 +10165,7 @@ func thirdPartyIn(msg string) bool {
 // (TestClaudeTUIRefusalIsNoAccountsFault). The words avoid quotaWords',
 // which would read it as an account out of quota.
 func thirdPartyRefused(name string, req *Request, code int, msg string) string {
-	if !thirdPartySaid(name, code, msg) {
+	if (name == "Claude Code" && strictInteractiveClaude()) || !thirdPartySaid(name, code, msg) {
 		return msg
 	}
 	if !req.interactive {
@@ -10529,6 +10542,7 @@ func relayFailing(w http.ResponseWriter, r *http.Request, from provider.Protocol
 				usage.add(Usage{ErrType: head[n-1].Code, RequestID: head[n-1].RequestID})
 				msg = thirdPartyRefused(name, req, code, msg)
 			}
+			code, msg = claudeReplyFailure(w, name, code, msg)
 			return writeError(w, from, code, name+": "+msg), msg
 		}
 		if begin != nil {
@@ -10659,6 +10673,7 @@ func relayFailing(w http.ResponseWriter, r *http.Request, from provider.Protocol
 		}
 		usage.add(Usage{ErrType: col.errCode})
 		msg = thirdPartyRefused(name, req, code, msg)
+		code, msg = claudeReplyFailure(w, name, code, msg)
 		return writeError(w, from, code, name+": "+msg), msg
 	}
 	ended(reply, stop, col.err == "" && r.Context().Err() == nil)

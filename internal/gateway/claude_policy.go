@@ -44,3 +44,16 @@ func repeatedClaude(ctx context.Context) bool {
 	seen, _ := ctx.Value(claudeAttempt{}).(*atomic.Bool)
 	return seen != nil && seen.Swap(true)
 }
+
+// Before the first response byte a lost reply would otherwise become a
+// retryable 502. Preserve explicit service limits and suppress SDK retry.
+func claudeReplyFailure(w http.ResponseWriter, name string, code int, msg string) (int, string) {
+	if name != "Claude Code" || !strictInteractiveClaude() {
+		return code, msg
+	}
+	w.Header().Set("X-Should-Retry", "false")
+	if code >= 500 || code == 408 {
+		return 400, claudeStop(fmt.Sprintf("reply uncertain after CLI submission, status %d", code)).Error()
+	}
+	return code, msg
+}
