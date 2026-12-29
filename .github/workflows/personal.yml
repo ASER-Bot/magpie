@@ -56,9 +56,11 @@ jobs:
         env:
           TAG: ${{ steps.tree.outputs.tag }}
         run: |
-          git archive "$(git write-tree)" | docker build --build-arg VERSION="$TAG" -t "local:$TAG" -
+          git archive "$(git write-tree)" | docker build --provenance=false --sbom=false \
+            --label org.opencontainers.image.source="https://github.com/${{ github.repository }}" \
+            --build-arg VERSION="$TAG" -t "local:$TAG" -
           docker save "local:$TAG" | gzip > "$RUNNER_TEMP/candidate.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: candidate
           path: ${{ runner.temp }}/candidate.tar.gz
@@ -71,7 +73,7 @@ jobs:
     permissions:
       packages: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: candidate
       - name: Publish only the versioned candidate
@@ -85,5 +87,17 @@ jobs:
           image="ghcr.io/aser-bot/magpie-personal:$TAG"
           docker tag "local:$TAG" "$image"
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$image"
-          echo "$image" >> "$GITHUB_STEP_SUMMARY"
+          docker push "$image" | tee push.log
+          digest=$(awk '/digest: sha256:/ {print $3}' push.log)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          ref="${image%:*}@$digest"
+          docker buildx imagetools inspect "$ref" --raw > manifest.json
+          jq -e 'if .manifests then
+            (.manifests | length == 1) and
+            (.manifests[0] | .platform.os == "linux" and .platform.architecture == "amd64" and
+              .annotations["vnd.docker.reference.type"] != "attestation-manifest")
+            else .config.digest != null end' manifest.json
+          docker pull "$ref"
+          docker image inspect "$ref" | jq -e --arg source "https://github.com/$GITHUB_REPOSITORY" \
+            '.[0] | .Os == "linux" and .Architecture == "amd64" and .Config.Labels["org.opencontainers.image.source"] == $source'
+          echo "Verified $image $ref linux/amd64 source=https://github.com/$GITHUB_REPOSITORY" | tee -a "$GITHUB_STEP_SUMMARY"
