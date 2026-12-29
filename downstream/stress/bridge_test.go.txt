@@ -1,0 +1,91 @@
+package gateway
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/testenv"
+)
+
+// Overlay only. The controller, simulated API and gateway share loopback.
+func TestClaudeOfflineStress(t *testing.T) {
+	scenario := os.Getenv("MAGPIE_STRESS")
+	if scenario == "" {
+		t.Skip("offline stress only")
+	}
+	links, _ := os.ReadDir("/sys/class/net")
+	limit, _ := strconv.Atoi(os.Getenv("STRESS_LIMIT"))
+	if len(links) != 1 || links[0].Name() != "lo" || (limit != 2 && limit != 3) {
+		t.Fatal("requires isolated loopback and limit 2 or 3")
+	}
+	freshRoom(t, limit)
+	logs := keepLog(t)
+	h := newScriptHarness(t, "ok", "")
+	for _, name := range []string{"STRICT_INTERACTIVE", "BLOCK_RECOVERY_REPLAY", "STATS", "IDLE_COUNT", "TUI_TRUST", "TUI_BYPASS", "SINGLE_ENTER"} {
+		t.Setenv("MAGPIE_CLAUDE_"+name, "1")
+	}
+	t.Setenv("MAGPIE_CLAUDE_IDLE_MIB", "640")
+	t.Setenv("MAGPIE_CLAUDE_IDLE_TIMEOUT", "2s")
+	if scenario == "C" {
+		old := claudeRoomWait
+		claudeRoomWait = 1200 * time.Millisecond
+		t.Cleanup(func() { claudeRoomWait = old })
+		t.Setenv("MAGPIE_CLAUDE_IDLE_TIMEOUT", "350ms")
+	}
+	dir := t.TempDir()
+	oldRuns, oldHelper := claudeTUIRuns, claudeTUIHelper
+	t.Cleanup(func() { claudeTUIRuns, claudeTUIHelper = oldRuns, oldHelper })
+	claudeTUIRuns = true
+	claudeTUIHelper = "/out/magpie"
+	if scenario != "D" {
+		claudeTUIHelper = filepath.Join(dir, "fake-helper")
+		testenv.Program(t, claudeTUIHelper, `#!/usr/bin/env python3
+import os,sys
+assert sys.argv[1]=="claude-tui-helper"
+os.execv(sys.argv[2],[a for a in sys.argv[2:] if a not in ("-p","--print")])
+`)
+	}
+	testenv.Program(t, filepath.Join(dir, "claude"), `#!/usr/bin/env python3
+exec(open("/fixture/cli.py").read())
+`)
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	if err := os.MkdirAll(h.config, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.config, ".claude.json"), []byte(`{"hasCompletedOnboarding":true,"theme":"dark","customApiKeyResponses":{"approved":["6789abcdefghijklmnop"],"rejected":[]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+claudeMCPPath+"{token}", h.s.subscription.mcpCall)
+	done := make(chan struct{})
+	mux.HandleFunc("GET /stop", func(w http.ResponseWriter, r *http.Request) { close(done) })
+	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		id := r.Header.Get("Job")
+		code, msg := h.s.serveClaudeSubscription(w, withClaudeAttempt(r), provider.Anthropic, h.p, "claude-sonnet-4-6", body, &Usage{})
+		if r.Context().Err() != nil {
+			// As in the router, count a closed client as 499. No HTTP
+			// response can be sent after a disconnect.
+			code, msg = canceled(r.Context())
+		}
+		fmt.Printf("TURN %s %d canceled=%t summary=%t %.240s\n", id, code, r.Context().Err() != nil, agentSummaryAsk(body), msg)
+	})
+	back := httptest.NewServer(mux)
+	t.Setenv("MAGPIE_ADDR", strings.TrimPrefix(back.URL, "http://"))
+	if err := os.WriteFile("/tmp/address", []byte(back.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	h.s.subscription.abortAll()
+	back.Close()
+	fmt.Print(logs.String())
+}
