@@ -182,9 +182,13 @@ func (c *claudeRoomT) take(ctx context.Context, what string) (func(left bool), e
 			timer = time.NewTimer(claudeRoomWait)
 			deadline = timer.C
 		}
+		look := roomLook
+		if p := claudeParkRoomWait(); p < look {
+			look = max(p, 50*time.Millisecond)
+		}
 		select {
 		case <-freed:
-		case <-time.After(roomLook):
+		case <-time.After(look):
 			// a run parked since before comes to have waited roomParkLongest
 		case <-deadline:
 			log.Printf("claude: %s found no room in %s", what, claudeRoomWait)
@@ -255,7 +259,7 @@ func letGoForRoom(most int) bool {
 	var idleBridge *subscriptionBridge
 	var idleKey string
 	now := time.Now()
-	parkMost := min(parkLongest, roomParkLongest)
+	parkMost := min(parkLongest, claudeParkRoomWait())
 	bridges.Range(func(k, _ any) bool {
 		b := k.(*subscriptionBridge)
 		b.mu.Lock()

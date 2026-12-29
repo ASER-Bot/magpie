@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -40,5 +41,46 @@ func TestClaudeSeparateInitBudgets(t *testing.T) {
 	t.Setenv("MAGPIE_CLAUDE_TUI_READY", "75s")
 	if claudeInitTimeout(false) != 30*time.Second || claudeInitTimeout(true) != 95*time.Second || controlWait != 10*time.Second {
 		t.Fatal("init timeout scopes")
+	}
+}
+
+func TestClaudeParkRoomWait(t *testing.T) {
+	for val, want := range map[string]time.Duration{
+		"":    roomParkLongest,
+		"bad": roomParkLongest,
+		"-5s": roomParkLongest,
+		"0s":  roomParkLongest,
+		"2m":  roomParkLongest,
+		"20s": 20 * time.Second,
+	} {
+		t.Setenv("MAGPIE_CLAUDE_PARK_WAIT", val)
+		if got := claudeParkRoomWait(); got != want {
+			t.Fatalf("park wait(%q) = %s, want %s", val, got, want)
+		}
+	}
+
+	fakeClaudeCalling(t)
+	freshRoom(t, 1)
+	oldWait := claudeRoomWait
+	claudeRoomWait = 15 * time.Second
+	t.Cleanup(func() { claudeRoomWait = oldWait })
+	t.Setenv("MAGPIE_CLAUDE_PARK_WAIT", "120ms")
+
+	s := New()
+	t.Cleanup(s.subscription.abortAll)
+	lead := askForCall(t, s, context.Background(), "lead: waiting on subagents")
+	if lead == 0 {
+		return
+	}
+	began := time.Now()
+	sub := askForCall(t, s, context.Background(), "subagent: needs slot")
+	if sub == 0 {
+		return
+	}
+	if waited := time.Since(began); waited > 10*time.Second {
+		t.Fatalf("subagent waited %s past MAGPIE_CLAUDE_PARK_WAIT", waited)
+	}
+	if leftover([]int{lead}, 3*time.Second) != 0 {
+		t.Fatal("parked lead was not released for subagent")
 	}
 }

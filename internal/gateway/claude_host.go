@@ -33,6 +33,16 @@ func claudeIdleRSS(budget, share int64) (int64, bool) {
 	return budget, false
 }
 
+// claudeParkRoomWait optionally shortens roomParkLongest when a queued
+// request waits for room held by a run parked on tool results.
+func claudeParkRoomWait() time.Duration {
+	d, e := time.ParseDuration(os.Getenv("MAGPIE_CLAUDE_PARK_WAIT"))
+	if e == nil && d > 0 && d < roomParkLongest {
+		return d
+	}
+	return roomParkLongest
+}
+
 // Use a separate timer for the process. Shortening the session timer
 // would discard the transcript and defeat resume. Called with b.mu held.
 func (b *subscriptionBridge) expireIdleCLI(r *subscriptionRun, key string) {
