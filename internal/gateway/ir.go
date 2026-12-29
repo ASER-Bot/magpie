@@ -321,7 +321,8 @@ type Request struct {
 	told bool
 	// replayed: the run started was given the conversation as a
 	// transcript (replaySession)
-	replayed bool
+	replayed        bool
+	resumeUncertain bool // writing the next turn to the CLI failed
 	// interactive, for the Claude bridge, is that the run answering this
 	// request is Claude Code's interactive mode, not claude -p: what a
 	// refusal it ends in is told with (thirdPartyRefused, #4503)

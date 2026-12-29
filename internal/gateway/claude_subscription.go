@@ -976,11 +976,14 @@ func claudeToRun() (claudeCLI, error) {
 	return claudeCLI{}, &claudeMissing{err}
 }
 
-func (c claudeCLI) command(ctx context.Context, args ...string) *exec.Cmd {
-	if c.wsl != nil {
-		return c.wsl.Command(ctx, args...)
+func (c claudeCLI) printCommand(ctx context.Context, reason string, args ...string) (*exec.Cmd, error) {
+	if err := allowClaudePrint(reason); err != nil {
+		return nil, err
 	}
-	return proc.CommandContext(ctx, c.path, args...)
+	if c.wsl != nil {
+		return c.wsl.Command(ctx, args...), nil
+	}
+	return proc.CommandContext(ctx, c.path, args...), nil
 }
 
 // claudeEuid is the user magpie runs as; a var for tests.
@@ -1545,7 +1548,11 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 			return nil, nil, err
 		}
 	} else {
-		cmd = binary.command(context.Background(), args...)
+		cmd, err = binary.printCommand(context.Background(), code, args...)
+		if err != nil {
+			cleanup()
+			return nil, nil, err
+		}
 	}
 	cmd.Dir = work
 	env, err := binary.proxied(ctx, claudeRunEnv(os.Environ(), prefix.runTTL()))
@@ -1756,6 +1763,9 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 	line, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": words.content(prompt)}})
 	if err := run.tell(line); err != nil {
 		run.abort()
+		if strictInteractiveClaude() {
+			return nil, nil, claudeStop("initial write uncertain")
+		}
 		return nil, nil, err
 	}
 	return run, segment, nil
@@ -2380,6 +2390,10 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 	if run == nil {
 		return nil, nil
 	}
+	if !run.tui && strictInteractiveClaude() {
+		run.abortFor("strict interactive")
+		return nil, nil
+	}
 	if !run.tui && wantTUI(req) {
 		if !run.keepsPrint() {
 			// a -p run from before the interactive mode was turned on goes
@@ -2518,6 +2532,7 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 		req.runTold(run)
 	}
 	if err := run.tell(line); err != nil {
+		req.resumeUncertain = true
 		run.abortFor("it could not be told the next turn: " + err.Error())
 		return nil, nil
 	}
@@ -9218,6 +9233,10 @@ func (b *subscriptionBridge) whyCallsLost(req *Request) string {
 
 func (s *Server) serveClaudeSubscription(w http.ResponseWriter, r *http.Request, from provider.Protocol, p provider.Provider, model string, body []byte, usage *Usage) (int, string) {
 	defer s.bridgeTurn()()
+	if repeatedClaude(r.Context()) {
+		msg := claudeStop("Claude attempt already made").Error()
+		return writeError(w, from, 400, msg), msg
+	}
 	if err := awaitPredecessorSessions(r.Context()); err != nil {
 		if r.Context().Err() != nil {
 			return http.StatusServiceUnavailable, "waiting for the previous gateway to save Claude sessions: " + err.Error()
@@ -9250,6 +9269,9 @@ func (s *Server) serveClaudeSubscription(w http.ResponseWriter, r *http.Request,
 		}
 		// a run let go past idleMost left its session for this turn, or
 		// the run whose calls another request answered first has it
+		if req.resumeUncertain && strictInteractiveClaude() {
+			return nil, nil, claudeStop("resume write uncertain")
+		}
 		from := s.subscription.unshelve(req, owner)
 		if from != nil {
 			defer s.subscription.resumed(from)
@@ -9409,7 +9431,7 @@ func bridgeRequest(r *http.Request, from provider.Protocol, name string, body []
 		// the interactive mode, which can't place them, it goes the
 		// default way, Claude Code placing its own, unless they keep
 		// enough history that it runs as -p for them (keptByPrint)
-		if req, err = parseAnthropicRequest(body, true); err != nil || claudeTUIOn() && !keptByPrint(req) {
+		if req, err = parseAnthropicRequest(body, true); err != nil || claudeTUIOn() && (strictInteractiveClaude() || !keptByPrint(req)) {
 			req, err = parse(from, body)
 		}
 	} else {
@@ -9443,6 +9465,7 @@ type askedAgain struct {
 func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, from provider.Protocol, name, model, owner string, body []byte, usage *Usage,
 	start func(ctx context.Context, req *Request) (*subscriptionRun, <-chan Event, error), again askedAgain, magpieSearch bool) (int, string) {
 	redo := again.code
+	strict := name == "Claude Code" && strictInteractiveClaude()
 	// refuse answers the client with a failure before there is a run: a
 	// status, or the error its stream ends with when that began in the
 	// turn's first ask
@@ -9451,6 +9474,10 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 			return again.begun.fail(w, code, said)
 		}
 		return writeError(w, from, code, said)
+	}
+	if strict && (!claudeTUIOn() || redo != "") {
+		msg := claudeStop("strict interactive requires the helper and Print mode off").Error()
+		return refuse(400, msg), msg
 	}
 	req, err := bridgeRequest(r, from, name, body)
 	if err != nil {
@@ -9520,7 +9547,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	// Windows 10 LTSC, every image turn a 502 the client asked again);
 	// or whose conversation holds a message it didn't take within
 	// unpastedFor (refusedMessages)
-	if name == "Claude Code" && claudeTUIOn() && !req.tuiRefused {
+	if !strict && name == "Claude Code" && claudeTUIOn() && !req.tuiRefused {
 		req.refusedThrough = s.subscription.refused.through(req.Messages, func() string {
 			return claudeFor(newerAsk{owner, claudeModelOf(r, model), len(req.Safeguards) > 0})
 		})
@@ -9535,12 +9562,16 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	if name == "Claude Code" {
 		onNewerClaude(req, owner, claudeModelOf(r, model))
 	}
-	if name == "Claude Code" && claudeTUIOn() && !req.tuiRefused && !req.unpasted && !req.guardPrint && keptByPrint(req) {
+	if strict && (req.guardPrint || req.tuiRefused) {
+		msg := claudeStop("strict interactive cannot honor the required Print mode or prior refusal").Error()
+		return refuse(400, msg), msg
+	}
+	if !strict && name == "Claude Code" && claudeTUIOn() && !req.tuiRefused && !req.unpasted && !req.guardPrint && keptByPrint(req) {
 		// the classifier's marks keep more than its fresh interactive
 		// run would write again each call: claude -p keeps them
 		req.clientCache.print, req.clientCache.kept = true, true
 	}
-	if name == "Claude Code" && req.clientCache == nil && !req.leanPrompt {
+	if !strict && name == "Claude Code" && req.clientCache == nil && !req.leanPrompt {
 		// a one-shot request that repeats a long stretch of a recent one's
 		// text is marked by magpie (ownMarks): a fresh interactive run
 		// would write it all again, as claude -p with Claude Code's own
@@ -9640,6 +9671,10 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	// cancellation callback owns it until the cut and rewind are finished.
 	defer func() { s.subscription.finishCancel(checkpoint) }()
 	run, results, how := s.subscription.match(req)
+	if strict && run != nil && !run.tui {
+		msg := claudeStop("waiting run is Print").Error()
+		return refuse(400, msg), msg
+	}
 	// Another request has the run's calls answered, or is answering them,
 	// or the run ended. Claude Code's fork sub-agents each start from their
 	// lead's conversation as it stands, a result for each of its calls and
@@ -9760,6 +9795,10 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 			// one is told the whole conversation, and the log, and what a
 			// later request is told of it (whyLost), say why
 			run.abortFor(err.Error())
+			if strict {
+				msg := claudeStop("tool continuation uncertain").Error()
+				return refuse(400, msg), msg
+			}
 			if run.tui && unpastedSaid(name, err.Error()) && !req.unpasted && claudeTUIOn() {
 				// the interactive mode wouldn't take the same words in a
 				// new run either: the conversation is told to claude -p,
@@ -9924,6 +9963,21 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	}
 	if req.interactive {
 		s.noteUnpasted(req, run, msg)
+	}
+	if strict && (code == redoAsPrint || code == redoAsNewer) {
+		gone()
+		reason := "service refused interactive request"
+		if unpastedSaid(name, msg) {
+			reason = "input unconfirmed"
+		}
+		if code == redoAsNewer {
+			reason = "newer CLI required"
+		}
+		msg = claudeStop(reason).Error()
+		if req.begun != nil {
+			return req.begun.fail(w, 400, msg), msg
+		}
+		return refuse(400, msg), msg
 	}
 	if code == redoAsNewer {
 		gone()

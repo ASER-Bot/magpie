@@ -62,7 +62,7 @@ func askClaude(ctx context.Context, configDir, model string) error {
 		}
 		err = askClaudeOn(ctx, binary, configDir, model)
 		var refused *askedTooOld
-		if !errors.As(err, &refused) {
+		if strictInteractiveClaude() || !errors.As(err, &refused) {
 			return err
 		}
 		version := ""
@@ -103,7 +103,10 @@ func askClaudeOn(ctx context.Context, binary claudeCLI, configDir, model string)
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	cmd := binary.command(ctx, claudeWarmArgs(model)...)
+	cmd, err := binary.printCommand(ctx, "warm-up or probe", claudeWarmArgs(model)...)
+	if err != nil {
+		return err
+	}
 	cmd.Dir = tmp
 	cmd.Stdin = strings.NewReader("hi")
 	env, err := binary.proxied(ctx, cleanClaudeEnv(os.Environ()))
@@ -249,6 +252,9 @@ func init() {
 // subscription's sign-in (one with the user:profile scope; a setup-token
 // account has none, and provider never reads one).
 func claudeUsage(ctx context.Context, configDir string) (string, error) {
+	if err := allowClaudePrint("usage"); err != nil {
+		return "", err
+	}
 	binary, err := claudeBinary()
 	if err != nil {
 		return "", err
@@ -258,7 +264,10 @@ func claudeUsage(ctx context.Context, configDir string) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(tmp)
-	cmd := binary.command(ctx, claudeUsageArgs()...)
+	cmd, err := binary.printCommand(ctx, "usage", claudeUsageArgs()...)
+	if err != nil {
+		return "", err
+	}
 	cmd.Dir = tmp
 	cmd.Stdin = strings.NewReader("")
 	env, err := binary.proxied(ctx, claudeUsageEnv())
