@@ -82,3 +82,28 @@ func TestClaudeStrictLostAnswer(t *testing.T) {
 		t.Fatal(code)
 	}
 }
+
+func TestClaudeStrictDoesNotRememberFailures(t *testing.T) {
+	t.Setenv(strictEnv, "1")
+	t.Run("refusal", func(t *testing.T) {
+		h, path := tuiThirdPartyHarness(t, "", "")
+		const system = "same agent"
+		for i := 1; i <= 2; i++ {
+			code, msg, _, _ := askThirdParty(t, h, system, false)
+			if code != 400 || !strings.Contains(msg, "service refused") || helperStarts(path) != i || h.s.subscription.tuiRefused(&Request{System: system}) {
+				t.Fatalf("turn %d: status=%d starts=%d reason=%s", i, code, helperStarts(path), msg)
+			}
+		}
+		h.s.subscription.refusedTUI(&Request{System: system}) // prior non-strict refusal
+		askThirdParty(t, h, system, false)
+		if helperStarts(path) != 3 {
+			t.Fatal("used a cached Print decision")
+		}
+	})
+	t.Run("image", func(t *testing.T) {
+		h, _ := unpastedHarness(t)
+		if code, _, _, _ := askImage(t, h, true, false); code != 400 || h.s.subscription.imagesUnpasted() {
+			t.Fatal("recorded image failure")
+		}
+	})
+}

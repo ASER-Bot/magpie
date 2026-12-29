@@ -9598,7 +9598,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	// interactive mode as a third-party app's runs as claude -p, which is
 	// served it: asked again after the refusal, or of a prompt refused
 	// within thirdPartyFor (#4503)
-	if name == "Claude Code" && claudeTUIOn() && (redo == thirdPartyCode || s.subscription.tuiRefused(req)) {
+	if !strict && name == "Claude Code" && claudeTUIOn() && (redo == thirdPartyCode || s.subscription.tuiRefused(req)) {
 		req.tuiRefused = true
 		if req.clientCache != nil {
 			req.clientCache.print = true
@@ -9626,8 +9626,8 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	if name == "Claude Code" {
 		onNewerClaude(req, owner, claudeModelOf(r, model))
 	}
-	if strict && (req.guardPrint || req.tuiRefused) {
-		msg := claudeStop("strict interactive cannot honor the required Print mode or prior refusal").Error()
+	if strict && req.guardPrint {
+		msg := claudeStop("strict interactive cannot honor the required Print mode").Error()
 		return refuse(400, msg), msg
 	}
 	if !strict && name == "Claude Code" && claudeTUIOn() && !req.tuiRefused && !req.unpasted && !req.guardPrint && keptByPrint(req) {
@@ -10026,10 +10026,10 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	if name == "Claude Code" {
 		logClaudeTurn(req, run, usage, code)
 	}
-	if req.interactive && thirdPartyIn(msg) {
+	if !strict && req.interactive && thirdPartyIn(msg) {
 		s.subscription.refusedTUI(req)
 	}
-	if req.interactive {
+	if !strict && req.interactive {
 		s.noteUnpasted(req, run, msg)
 	}
 	if strict && (code == redoAsPrint || code == redoAsNewer) {
