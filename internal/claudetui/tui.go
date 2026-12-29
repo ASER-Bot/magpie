@@ -501,6 +501,7 @@ const onboardTries = 3
 // flag, or the account's default mode, #5042), when BypassEnv says so;
 // otherwise each is its user's to answer, and the run ends, saying so.
 func (s *shim) ready() error {
+	readyWait := readyWait + ReadyExtension()
 	deadline := time.After(readyWait)
 	answered := 0
 	prompted := false

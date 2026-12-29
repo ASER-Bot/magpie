@@ -280,11 +280,12 @@ type subscriptionRun struct {
 	// takeNamedOwner), and idleKey and idleAt say it is waiting for one.
 	// convKey is the conversation it has had, whatever the model
 	// (conversationKeys).
-	stdin   io.WriteCloser
-	owner   atomic.Pointer[string]
-	idleKey string
-	idleAt  time.Time
-	convKey string
+	stdin     io.WriteCloser
+	owner     atomic.Pointer[string]
+	idleKey   string
+	idleAlarm *time.Timer // under bridge.mu
+	idleAt    time.Time
+	convKey   string
 	// convPrev is the boundary before convKey's (conversationKeys): the
 	// conversation as the client has it, when the run went on with a side
 	// question after its last turn — a prompt suggestion — whose exchange
@@ -1551,6 +1552,17 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 			initSchema = schema
 		}
 	}
+	req.claudePath = "fresh"
+	if req.replayed {
+		req.claudePath = "transcript"
+	} else if from != nil {
+		req.claudePath = "resume"
+	} else if hasReply(req.Messages) {
+		req.claudePath = "full"
+	}
+	if claudeStats() {
+		log.Printf("claude_policy event=launch tui=%t reason=%q path=%s", tui, code, req.claudePath)
+	}
 	noteClaudeRun(code)
 	noteEntry(ctx, tui, code)
 	var cmd *exec.Cmd
@@ -1719,15 +1731,17 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		// claudetui.ReadyWait: the wait is longer. 10s ended the helper
 		// as it waited, and every try of the turn was answered 502 with
 		// no reason (#4504).
-		wait := controlWait
-		if tui {
-			wait = tuiInitWait
-		}
+		wait := claudeInitTimeout(tui)
 		hello := map[string]any{"subtype": "initialize"}
 		if initSchema != nil {
 			hello["jsonSchema"] = initSchema
 		}
-		if err := run.cliControlWithin(ctx, hello, wait); err != nil {
+		began := time.Now()
+		initErr := run.cliControlWithin(ctx, hello, wait)
+		if claudeStats() {
+			log.Printf("claude_policy event=initialize tui=%t resume=%t elapsed_ms=%d ok=%t", tui, from != nil, time.Since(began).Milliseconds(), initErr == nil)
+		}
+		if err := initErr; err != nil {
 			run.abort()
 			if tui && client && configDir == "" && run.saidOnEnd(claudetui.Untrusted) {
 				kept = true
@@ -2221,6 +2235,9 @@ func (c claudeCLI) tuiEnv(env []string, configDir string) []string {
 	if strictInteractiveClaude() {
 		env = append(env, claudetui.SingleEnterEnv+"=1")
 	}
+	if claudetui.ReadyExtension() > 0 {
+		env = append(env, claudetui.ReadyEnv+"="+os.Getenv(claudetui.ReadyEnv))
+	}
 	if c.wsl != nil {
 		env = append(env, claudetui.WSLEnv+"="+c.tuiWSL(configDir))
 	}
@@ -2399,6 +2416,9 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 	}
 	if run != nil {
 		delete(b.idle, run.idleKey)
+		if run.idleAlarm != nil {
+			run.idleAlarm.Stop()
+		}
 		run.idleKey = ""
 		run.behindKey, run.behindTurn, run.behindLine, run.behindMsg = "", "", "", ""
 	}
@@ -3201,7 +3221,9 @@ func (b *subscriptionBridge) keepIdle(r *subscriptionRun, key, conv string) bool
 	if conv != "" {
 		r.convKey = conv
 	}
-	for len(b.idle) > idleMost {
+	most := claudeIdleCount()
+	b.expireIdleCLI(r, key)
+	for len(b.idle) > most {
 		var oldKey string
 		var oldest *subscriptionRun
 		for k, run := range b.idle {
@@ -3221,7 +3243,7 @@ func (b *subscriptionBridge) keepIdle(r *subscriptionRun, key, conv string) bool
 	}
 	b.mu.Unlock()
 	for _, run := range drop {
-		run.abortFor("another run was kept in its place (" + strconv.Itoa(idleMost) + " wait at most)")
+		run.abortFor("another run was kept in its place (" + strconv.Itoa(most) + " wait at most)")
 	}
 	claudeRoom.nudge() // an ask waiting for room may let it go
 	return true
@@ -9066,6 +9088,9 @@ func (b *subscriptionBridge) removeRun(run *subscriptionRun) {
 	for _, id := range results {
 		keepLost(b.lostCalls, id, lost, 4*lostMost)
 	}
+	if run.idleAlarm != nil {
+		run.idleAlarm.Stop()
+	}
 	delete(b.runs, run.token)
 	if run.idleKey != "" && b.idle[run.idleKey] == run {
 		delete(b.idle, run.idleKey)
@@ -9287,6 +9312,7 @@ func (s *Server) serveClaudeSubscription(w http.ResponseWriter, r *http.Request,
 			noteWireTier(ctx, provider.Anthropic, []byte(`{"speed":"fast"}`))
 		}
 		if run, events := s.subscription.resume(req, owner); run != nil {
+			req.claudePath = "live"
 			return run, events, nil
 		}
 		// a run let go past idleMost left its session for this turn, or
@@ -9695,6 +9721,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	// Early returns release the registration. After the run starts the
 	// cancellation callback owns it until the cut and rewind are finished.
 	defer func() { s.subscription.finishCancel(checkpoint) }()
+	req.claudePath = "tools"
 	run, results, how := s.subscription.match(req)
 	if strict && run != nil && !run.tui {
 		msg := claudeStop("waiting run is Print").Error()
@@ -9960,7 +9987,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 		// any other if that doesn't take its message (redoable)
 		req.unpasted = false
 	}
-	if name == "Claude Code" {
+	if name == "Claude Code" && !strict {
 		req.tooOld = func(t *claudeTooOld, msg string, begun bool) (bool, int, string) {
 			return t.answer(r.Context(), newerAsk{owner, claudeModelOf(r, model), len(req.Safeguards) > 0}, run.claude, run.version, msg, redo, begun)
 		}
@@ -9983,6 +10010,9 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 		}
 		run.ended(req, said, stop, ok)
 	})
+	if name == "Claude Code" {
+		logClaudeTurn(req, run, usage, code)
+	}
 	if req.interactive && thirdPartyIn(msg) {
 		s.subscription.refusedTUI(req)
 	}

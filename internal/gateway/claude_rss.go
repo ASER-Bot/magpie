@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/yetone/magpie/internal/proc"
 )
@@ -84,6 +85,9 @@ func (r *subscriptionRun) sizeUp(share int64, letGo func(why string)) {
 	read, start := claudeRunRSS, sizeUpStart
 	budget, why := claudeRunBudget()
 	budget = budget * share / 2
+	if cap, limited := claudeIdleRSS(budget, share); limited {
+		budget, why = cap, "MAGPIE_CLAUDE_IDLE_MIB"
+	}
 	pid := r.pid()
 	start(func() {
 		rss, ok := read(t)
@@ -126,11 +130,14 @@ func (r *subscriptionRun) pid() int {
 // next turn resumes it in a new Claude Code. One taken for its next turn
 // meanwhile is read again once that is over.
 func (b *subscriptionBridge) letGoOversized(r *subscriptionRun, key, why string) {
+	b.releaseIdleCLI(r, key, why, time.Time{})
+}
+func (b *subscriptionBridge) releaseIdleCLI(r *subscriptionRun, key, why string, at time.Time) {
 	b.mu.Lock()
 	r.mu.Lock()
 	closed := r.closed
 	r.mu.Unlock()
-	if closed || r.idleKey != key || b.idle[key] != r {
+	if closed || !at.IsZero() && r.idleAt != at || r.idleKey != key || b.idle[key] != r {
 		b.mu.Unlock()
 		return
 	}

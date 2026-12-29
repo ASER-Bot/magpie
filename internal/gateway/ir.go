@@ -322,6 +322,7 @@ type Request struct {
 	// replayed: the run started was given the conversation as a
 	// transcript (replaySession)
 	replayed        bool
+	claudePath      string // how the CLI obtained its context
 	historyBytes    int    // wire body size before image downloads
 	recovery        string // previous session selected but unavailable
 	resumeUncertain bool   // writing the next turn to the CLI failed
