@@ -1,10 +1,12 @@
 package gateway
 
 import (
-	"github.com/yetone/magpie/internal/provider"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/yetone/magpie/internal/provider"
 )
 
 const strictEnv = "MAGPIE_CLAUDE_STRICT_INTERACTIVE"
@@ -50,7 +52,7 @@ func TestClaudeStrictNoPrint(t *testing.T) {
 		}
 	}
 	ctx := withClaudeAttempt(httptest.NewRequest("POST", "/", nil)).Context()
-	if repeatedClaude(ctx) || !repeatedClaude(ctx) {
+	if claudeTry(ctx).repeated() || !claudeTry(ctx).repeated() {
 		t.Fatal("attempt guard")
 	}
 }
@@ -106,4 +108,43 @@ func TestClaudeStrictDoesNotRememberFailures(t *testing.T) {
 			t.Fatal("recorded image failure")
 		}
 	})
+}
+
+func TestClaudeStrictPreflightDoesNotClaim(t *testing.T) {
+	t.Setenv(strictEnv, "1")
+	h, path := tuiHelperHarness(t, "")
+	freshRoom(t, 1)
+	old := claudeRoomWait
+	claudeRoomWait = 40 * time.Millisecond
+	t.Cleanup(func() { claudeRoomWait = old })
+	r := withClaudeAttempt(httptest.NewRequest("POST", "/v1/messages", nil))
+	ask := func(body string) int {
+		code, _ := h.s.serveClaudeSubscription(httptest.NewRecorder(), r, provider.Anthropic, h.p, "claude-sonnet-5", []byte(body), &Usage{})
+		return code
+	}
+	const body = `{"model":"claude-sonnet-5","max_tokens":40,"messages":[{"role":"user","content":"hello"}]}`
+	if ask(strings.Replace(body, `"hello"`, `[{"type":"image","source":{"type":"url","url":"http://127.0.0.1:1/image.png"}}]`, 1)) != 400 || claudeTry(r.Context()).started.Load() {
+		t.Fatal("image preflight claimed turn")
+	}
+	release, err := claudeRoom.take(t.Context(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := ask(body)
+	release(false)
+	if code != 503 || claudeTry(r.Context()).started.Load() {
+		t.Fatalf("capacity preflight %d", code)
+	}
+	if ask(body) != 200 || ask(body) != 400 || helperStarts(path) != 1 {
+		t.Fatal("preflight must leave one launch available")
+	}
+}
+func TestClaudeStrictKnownFailures(t *testing.T) {
+	t.Setenv(strictEnv, "1")
+	for status, reason := range map[int]string{502: claudeTUIErrLead + " failed to start", 503: "service unavailable", 529: "Overloaded"} {
+		w := httptest.NewRecorder()
+		if c, m := claudeReplyFailure(w, "Claude Code", status, reason); c != status || m != reason || w.Header().Get("X-Should-Retry") != "false" {
+			t.Fatalf("%d %q", c, m)
+		}
+	}
 }

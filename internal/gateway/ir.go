@@ -322,10 +322,11 @@ type Request struct {
 	// replayed: the run started was given the conversation as a
 	// transcript (replaySession)
 	replayed        bool
-	claudePath      string // how the CLI obtained its context
-	historyBytes    int    // wire body size before image downloads
-	recovery        string // previous session selected but unavailable
-	resumeUncertain bool   // writing the next turn to the CLI failed
+	claudeTry       *claudeAttempt // shared across account candidates, not across HTTP requests
+	claudePath      string         // how the CLI obtained its context
+	historyBytes    int            // wire body size before image downloads
+	recovery        string         // previous session selected but unavailable
+	resumeUncertain bool           // writing the next turn to the CLI failed
 	// interactive, for the Claude bridge, is that the run answering this
 	// request is Claude Code's interactive mode, not claude -p: what a
 	// refusal it ends in is told with (thirdPartyRefused, #4503)

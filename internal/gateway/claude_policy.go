@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"sync/atomic"
 )
 
@@ -32,17 +33,20 @@ func allowClaudePrint(reason string) error {
 
 // Each serve has its own latch, shared across account attempts. Never
 // deduplicate by prompt: two agents can legitimately ask the same thing.
-type claudeAttempt struct{}
+type claudeAttempt struct{ started atomic.Bool }
+type claudeAttemptKey struct{}
+
+func claudeTry(ctx context.Context) *claudeAttempt {
+	a, _ := ctx.Value(claudeAttemptKey{}).(*claudeAttempt)
+	return a
+}
+func (a *claudeAttempt) repeated() bool { return a != nil && a.started.Swap(true) }
 
 func withClaudeAttempt(r *http.Request) *http.Request {
 	if !strictInteractiveClaude() {
 		return r
 	}
-	return r.WithContext(context.WithValue(r.Context(), claudeAttempt{}, new(atomic.Bool)))
-}
-func repeatedClaude(ctx context.Context) bool {
-	seen, _ := ctx.Value(claudeAttempt{}).(*atomic.Bool)
-	return seen != nil && seen.Swap(true)
+	return r.WithContext(context.WithValue(r.Context(), claudeAttemptKey{}, new(claudeAttempt)))
 }
 
 // Before the first response byte a lost reply would otherwise become a
@@ -52,6 +56,11 @@ func claudeReplyFailure(w http.ResponseWriter, name string, code int, msg string
 		return code, msg
 	}
 	w.Header().Set("X-Should-Retry", "false")
+	// A local start diagnostic and explicit unavailability/overload
+	// carry useful status. Neither is evidence of a lost answer.
+	if strings.Contains(msg, claudeTUIErrLead) || code == http.StatusServiceUnavailable || code == 529 {
+		return code, msg
+	}
 	if code >= 500 || code == 408 {
 		return 400, claudeStop(fmt.Sprintf("reply uncertain after CLI submission, status %d", code)).Error()
 	}

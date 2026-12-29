@@ -1633,6 +1633,12 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 	if tui {
 		cmd.Env = binary.tuiEnv(cmd.Env, configDir)
 	}
+	// Reserve the attempt only after account, capacity, CLI and
+	// environment checks, immediately before preparing the child pipes.
+	if req.claudeTry.repeated() {
+		cleanup()
+		return nil, nil, claudeStop("Claude attempt already made")
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cleanup()
@@ -2415,6 +2421,11 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 		}
 	}
 	if run != nil {
+		if req.claudeTry.repeated() {
+			b.mu.Unlock()
+			req.resumeUncertain = true
+			return nil, nil
+		}
 		delete(b.idle, run.idleKey)
 		if run.idleAlarm != nil {
 			run.idleAlarm.Stop()
@@ -9286,7 +9297,7 @@ func (b *subscriptionBridge) whyCallsLost(req *Request) string {
 
 func (s *Server) serveClaudeSubscription(w http.ResponseWriter, r *http.Request, from provider.Protocol, p provider.Provider, model string, body []byte, usage *Usage) (int, string) {
 	defer s.bridgeTurn()()
-	if repeatedClaude(r.Context()) {
+	if a := claudeTry(r.Context()); a != nil && a.started.Load() {
 		msg := claudeStop("Claude attempt already made").Error()
 		return writeError(w, from, 400, msg), msg
 	}
@@ -9546,6 +9557,12 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	}
 	if name == "Claude Code" {
 		req.historyBytes = len(body)
+		if strict {
+			req.claudeTry = claudeTry(r.Context())
+			if req.claudeTry == nil {
+				req.claudeTry = new(claudeAttempt)
+			}
+		}
 	}
 	// output_config's effort is the level the CLI thinks at (--effort), which
 	// works whatever the turn thinks: taken also when the request asks no
@@ -9817,6 +9834,11 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	if run != nil {
 		req.clientCache.selected(false)
 		if name == "Claude Code" {
+			if req.claudeTry.repeated() {
+				run.released()
+				msg := claudeStop("Claude attempt already made").Error()
+				return refuse(400, msg), msg
+			}
 			err = run.setSafeguards(req)
 		}
 		// the tools are the run's before its agent is handed them: from
@@ -9940,6 +9962,9 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 			code = 503
 		} else if errors.As(err, &refused) || errors.As(err, &tui) {
 			code = 400
+		}
+		if strict && req.claudeTry.started.Load() {
+			w.Header().Set("X-Should-Retry", "false")
 		}
 		return refuse(code, name+": "+err.Error()), err.Error()
 	}
