@@ -33,3 +33,53 @@ func TestClaudeRecoveryDoesNotReissue(t *testing.T) {
 		t.Fatalf("legitimate fresh history %d %q", code, msg)
 	}
 }
+
+func TestClaudeProtectedCacheTransition(t *testing.T) {
+	t.Setenv("MAGPIE_CLAUDE_BLOCK_RECOVERY_REPLAY", "1")
+	TestClaudeClientCachePrefixRestart(t)
+}
+func TestClaudeProtectedShelfFailures(t *testing.T) {
+	t.Setenv("MAGPIE_CLAUDE_BLOCK_RECOVERY_REPLAY", "1")
+	for _, kind := range []string{"session_missing", "shelf_write_incomplete", "shelf_cut_failed"} {
+		t.Run(kind, func(t *testing.T) {
+			h := newResumeHarness(t)
+			h.ask("s", "one")
+			b := h.s.subscription
+			b.mu.Lock()
+			var r *subscriptionRun
+			for _, run := range b.idle {
+				r = run
+				break
+			}
+			if r == nil {
+				b.mu.Unlock()
+				t.Fatal("no idle run")
+			}
+			key := r.idleKey
+			b.shelve(r, false)
+			delete(b.idle, key)
+			r.idleKey = ""
+			s := b.shelf[key]
+			switch kind {
+			case "session_missing":
+				s.session = "absent"
+			case "shelf_write_incomplete":
+				s.written = make(chan struct{})
+				close(s.written)
+				s.whole = false
+			case "shelf_cut_failed":
+				delete(b.shelf, key)
+				s.key = "side"
+				s.behind = key
+				s.behindLine = "absent"
+				b.shelf[s.key] = s
+			}
+			b.mu.Unlock()
+			<-r.abort()
+			code, msg := h.askCode("s", "one", "two")
+			if code != 400 || !strings.Contains(msg, kind) || len(h.runs()) != 1 {
+				t.Fatalf("status %d reason %.160s starts %d", code, msg, len(h.runs()))
+			}
+		})
+	}
+}

@@ -1226,9 +1226,6 @@ func (b *subscriptionBridge) untrustedHere(req *Request, binary claudeCLI, confi
 
 // startRun is start's Claude Code, from the saved session from when set.
 func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, configDir, owner string, from *savedSession) (*subscriptionRun, <-chan Event, error) {
-	if from != nil {
-		req.recovery = "saved_unavailable"
-	}
 	if from != nil && from.unpasted {
 		// a branch of a claude -p run started for a message the
 		// interactive mode didn't take goes on as -p, as the run's next
@@ -1373,7 +1370,15 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 				from.discard() // unless the run took it
 			}
 		}(from)
-		if sessions == nil || !slices.Equal(from.sessions, sessions) || !from.saved() {
+		switch {
+		case !from.saved():
+			req.recovery = "session_missing"
+			from = nil
+		case len(sessions) == 0:
+			req.recovery = "session_directory_unavailable"
+			from = nil
+		case !slices.Equal(from.sessions, sessions):
+			req.changedClaudeContext("session_directory_changed")
 			from = nil
 		}
 	}
@@ -1382,6 +1387,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		// mode was turned on: -p's prompt isn't the interactive mode's,
 		// so the cache has nothing of it; a new interactive Claude Code
 		// is told the whole conversation, never a -p run
+		req.changedClaudeContext("mode_changed")
 		log.Printf("claude: a branch of a claude -p run's session goes to a new interactive Claude Code, told the whole conversation")
 		from, req.branch = nil, nil
 	}
@@ -1404,6 +1410,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 			sid, err = cutter(from.sessions, from.session, from.cut)
 		}
 		if err != nil {
+			req.recovery = "branch_cut_failed"
 			log.Printf("claude: a branch of a run's session couldn't be cut (%v); a new Claude Code is told the whole conversation", err)
 			from, req.branch = nil, nil
 		} else {
@@ -2104,7 +2111,7 @@ func (r *subscriptionRun) setSafeguards(req *Request) error {
 		tail = "" // its own marks, not the client's (startRun)
 	}
 	if r.clientMarks != (req.clientCache != nil) || !r.cachePrefix.accepts(tail) {
-		return errors.New("client cache marks changed; restart Claude Code")
+		return errClaudeCacheChange
 	}
 	if r.cacheTail == tail && bytes.Equal(r.safeguards, req.Safeguards) && (len(req.Safeguards) == 0 || r.safeguardBeta == req.SafeguardBeta) {
 		return nil
@@ -2421,11 +2428,6 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 		}
 	}
 	if run != nil {
-		if req.claudeTry.repeated() {
-			b.mu.Unlock()
-			req.resumeUncertain = true
-			return nil, nil
-		}
 		delete(b.idle, run.idleKey)
 		if run.idleAlarm != nil {
 			run.idleAlarm.Stop()
@@ -2508,6 +2510,9 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 		<-rewinding
 	}
 	if err := run.setSafeguards(req); err != nil {
+		if errors.Is(err, errClaudeCacheChange) {
+			req.changedClaudeContext("cache_prefix_changed")
+		}
 		run.abortFor("its safeguards could not be set for the next turn: " + err.Error())
 		return nil, nil
 	}
@@ -2566,6 +2571,7 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 			if req.claudeFast {
 				why = "its fast mode is set at its start, and the next turn asks it on"
 			}
+			req.changedClaudeContext("fast_mode_changed")
 			run.abortFor(why)
 			return nil, nil
 		}
@@ -2578,6 +2584,11 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 	// resume returns (#9148)
 	if req.runTold != nil {
 		req.runTold(run)
+	}
+	if req.claudeTry.repeated() {
+		req.resumeUncertain = true
+		run.abortFor("another candidate claimed this request")
+		return nil, nil
 	}
 	if err := run.tell(line); err != nil {
 		req.resumeUncertain = true
@@ -3623,23 +3634,29 @@ func (b *subscriptionBridge) unshelve(req *Request, owner string) *savedSession 
 	if s == nil {
 		return nil
 	}
-	req.recovery = "shelf_unavailable"
 	s.timer.Stop()
 	if s.written != nil {
 		// a one-off's run is still writing its reply's line (#10125)
 		<-s.written
 		if !s.whole {
+			req.recovery = "shelf_write_incomplete"
 			b.resumed(s)
 			s.discard()
 			return nil
 		}
 	}
 	if !s.cachePrefix.accepts(req.cacheTail()) {
+		if s.saved() {
+			req.changedClaudeContext("cache_prefix_changed")
+		} else {
+			req.recovery = "session_missing"
+		}
 		b.resumed(s)
 		s.discard()
 		return nil
 	}
 	if behind && !s.cutBehind() {
+		req.recovery = "shelf_cut_failed"
 		b.resumed(s)
 		s.discard()
 		return nil

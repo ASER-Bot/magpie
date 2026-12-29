@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"errors"
 	"log"
 	"os"
 	"strconv"
@@ -29,4 +30,17 @@ func (r *Request) checkClaudeReplay(reason string, uncertain bool) error {
 
 func blockClaudeRecovery() bool {
 	return strictInteractiveClaude() || os.Getenv("MAGPIE_CLAUDE_BLOCK_RECOVERY_REPLAY") == "1"
+}
+
+var errClaudeCacheChange = errors.New("client cache marks changed; restart Claude Code")
+
+// A known configuration transition is a cold start, subject to the
+// optional history limit. Never clear evidence of a failed restoration.
+func (r *Request) changedClaudeContext(reason string) {
+	if r.recovery == "live_unavailable" && !r.resumeUncertain {
+		r.recovery = ""
+	}
+	if blockClaudeRecovery() || claudeStats() {
+		log.Printf("claude_policy event=context_changed reason=%s", reason)
+	}
 }
