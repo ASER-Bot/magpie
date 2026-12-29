@@ -5202,6 +5202,9 @@ func runTTLForAccount(req *Request, env []string, user string) string {
 	if claudeForced5m(env) {
 		return "5m"
 	}
+	if req != nil && claudeAgentSummaryMode() == "5m" && agentSummaryReq(req) {
+		return "5m"
+	}
 	if req != nil {
 		if req.askedTTL == "1h" {
 			return "1h"
@@ -9386,6 +9389,9 @@ func (s *Server) serveClaudeSubscription(w http.ResponseWriter, r *http.Request,
 			if why := s.subscription.whyNoRun(req, owner); why != "" {
 				log.Printf("claude: no run waits for this turn: %s", why)
 			}
+			if err := req.checkClaudeAgentSummaryCold(); err != nil {
+				return nil, nil, err
+			}
 		}
 		s.subscription.retire(owner, req)
 		if req.Effort == "" && autoModeClassifier(req) {
@@ -9980,7 +9986,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 		} else if errors.As(err, &refused) || errors.As(err, &tui) {
 			code = 400
 		}
-		if strict && req.claudeTry.started.Load() {
+		if (strict && req.claudeTry.started.Load()) || errors.As(err, &tui) && (strict || blockClaudeRecovery() || claudeAgentSummaryMode() != "") {
 			w.Header().Set("X-Should-Retry", "false")
 		}
 		return refuse(code, name+": "+err.Error()), err.Error()

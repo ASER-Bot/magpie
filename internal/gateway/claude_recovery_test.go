@@ -4,6 +4,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -94,4 +95,107 @@ func TestClaudeProtectedShelfFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClaudeAgentSummaryPolicy(t *testing.T) {
+	for input, want := range map[string]string{
+		"":            "",
+		"0":           "",
+		"false":       "",
+		"allow":       "",
+		"5m":          "5m",
+		"5M":          "5m",
+		"branch_only": "branch_only",
+		"branch-only": "branch_only",
+		"typo":        "branch_only",
+	} {
+		t.Setenv("MAGPIE_CLAUDE_AGENT_SUMMARY", input)
+		if got := claudeAgentSummaryMode(); got != want {
+			t.Fatalf("mode(%q) = %q, want %q", input, got, want)
+		}
+	}
+
+	summaryReq := &Request{
+		askedTTL: "1h",
+		Messages: []Message{
+			{Role: "user", Parts: []Part{{Kind: Text, Text: "task"}}},
+			{Role: "assistant", Parts: []Part{{Kind: Text, Text: "working"}}},
+			{Role: "user", Parts: []Part{{Kind: Text, Text: "Describe your most recent action in 3-5 words."}}},
+		},
+	}
+	normalReq := &Request{
+		askedTTL: "1h",
+		Messages: []Message{
+			{Role: "user", Parts: []Part{{Kind: Text, Text: "task"}}},
+			{Role: "assistant", Parts: []Part{{Kind: Text, Text: "working"}}},
+			{Role: "user", Parts: []Part{{Kind: Text, Text: "continue"}}},
+		},
+	}
+
+	t.Run("5m_mode_forces_5m_ttl_for_summary_only", func(t *testing.T) {
+		t.Setenv("MAGPIE_CLAUDE_AGENT_SUMMARY", "5m")
+		if got := runTTLForAccount(summaryReq, nil, ""); got != "5m" {
+			t.Fatalf("summary ttl = %q, want 5m", got)
+		}
+		if got := runTTLForAccount(normalReq, nil, ""); got != "1h" {
+			t.Fatalf("normal ttl = %q, want 1h", got)
+		}
+	})
+
+	const coldSummaryBody = `{"model":"claude-sonnet-5","max_tokens":100,"system":"rules B","messages":[{"role":"user","content":"task"},{"role":"assistant","content":"working"},{"role":"user","content":"Describe your most recent action in 3-5 words."}]}`
+	const normalColdBody = `{"model":"claude-sonnet-5","max_tokens":100,"system":"rules C","messages":[{"role":"user","content":"task"},{"role":"assistant","content":"working"},{"role":"user","content":"continue"}]}`
+
+	t.Run("branch_only_blocks_cold_without_claiming_room_and_allows_live_reuse", func(t *testing.T) {
+		logs := keepLog(t)
+		t.Setenv("MAGPIE_CLAUDE_AGENT_SUMMARY", "branch_only")
+		t.Setenv("MAGPIE_CLAUDE_STATS", "1")
+		h := newResumeHarness(t)
+		// Establish one live idle run for "rules A" with ("task" -> "ok").
+		h.ask("rules A", "task")
+		before := len(h.runs())
+
+		// Fill claudeRoom completely so any attempt to take a slot would block/503.
+		freshRoom(t, 1)
+		oldWait := claudeRoomWait
+		claudeRoomWait = 50 * time.Millisecond
+		t.Cleanup(func() { claudeRoomWait = oldWait })
+		release, err := claudeRoom.take(t.Context(), "busy parent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release(false)
+
+		w := httptest.NewRecorder()
+		code, msg := h.s.serveClaudeSubscription(w, httptest.NewRequest("POST", "/v1/messages", nil), provider.Anthropic, h.p, "claude-sonnet-5", []byte(coldSummaryBody), &Usage{})
+		if code != 400 || !strings.Contains(msg, "agent summary cold start blocked") || w.Header().Get("X-Should-Retry") != "false" {
+			t.Fatalf("cold summary: code=%d retry=%q msg=%q", code, w.Header().Get("X-Should-Retry"), msg)
+		}
+		if len(h.runs()) != before {
+			t.Fatalf("cold summary started a CLI: before=%d after=%d", before, len(h.runs()))
+		}
+		if !strings.Contains(logs.String(), "claude_policy event=history reason=agent_summary_cold") {
+			t.Fatalf("missing history policy log: %s", logs.String())
+		}
+
+		// A summary continuing the live idle run ("rules A") still succeeds and reuses it.
+		liveSummaryBody := `{"model":"claude-sonnet-5","max_tokens":100,"system":"rules A","tools":[{"name":"read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"task"},{"role":"assistant","content":"ok"},{"role":"user","content":"Describe your most recent action in 3-5 words."}]}`
+		code, msg = h.s.serveClaudeSubscription(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/messages", nil), provider.Anthropic, h.p, "claude-sonnet-5", []byte(liveSummaryBody), &Usage{})
+		if code != 200 || len(h.runs()) != before {
+			t.Fatalf("live summary reuse failed: code=%d msg=%q starts=%d", code, msg, len(h.runs())-before)
+		}
+	})
+
+	t.Run("branch_only_keeps_normal_cold_and_default_keeps_upstream", func(t *testing.T) {
+		h := newResumeHarness(t)
+		t.Setenv("MAGPIE_CLAUDE_AGENT_SUMMARY", "branch_only")
+		code, msg := h.s.serveClaudeSubscription(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/messages", nil), provider.Anthropic, h.p, "claude-sonnet-5", []byte(normalColdBody), &Usage{})
+		if code != 200 {
+			t.Fatalf("normal cold turn blocked: code=%d msg=%q", code, msg)
+		}
+		t.Setenv("MAGPIE_CLAUDE_AGENT_SUMMARY", "")
+		code, msg = h.s.serveClaudeSubscription(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/messages", nil), provider.Anthropic, h.p, "claude-sonnet-5", []byte(coldSummaryBody), &Usage{})
+		if code != 200 {
+			t.Fatalf("default mode blocked cold summary: code=%d msg=%q", code, msg)
+		}
+	})
 }
