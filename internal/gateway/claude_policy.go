@@ -24,8 +24,23 @@ func claudeStop(reason string) error {
 	return &tuiRefusal{fmt.Errorf("Claude Code bridge stopped (%s). No automatic resubmission", reason)}
 }
 
+// allowClaudeUsageRead permits Claude Code's read-only `-p /usage`
+// quota query under strict interactive mode. Chat turns, warm-ups and
+// probes remain blocked from using Print mode.
+func allowClaudeUsageRead() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("MAGPIE_CLAUDE_ALLOW_USAGE_READ"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func allowClaudePrint(reason string) error {
 	if strictInteractiveClaude() {
+		if reason == "usage" && allowClaudeUsageRead() {
+			return nil
+		}
 		return claudeStop("strict interactive: " + reason)
 	}
 	return nil

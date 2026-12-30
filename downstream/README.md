@@ -24,6 +24,7 @@
 ```yaml
 environment:
   MAGPIE_CLAUDE_STRICT_INTERACTIVE: "1"
+  MAGPIE_CLAUDE_ALLOW_USAGE_READ: "1"
   MAGPIE_CLAUDE_BLOCK_RECOVERY_REPLAY: "1"
   MAGPIE_CLAUDE_AGENT_SUMMARY: "block_all"
   MAGPIE_CLAUDE_TUI_READY: "75s"
@@ -37,7 +38,8 @@ environment:
 
 | MAGPIE_CLAUDE_ 后缀 | 缺省行为 | 启用影响 |
 |---|---|---|
-| STRICT_INTERACTIVE | 关 | 1 开。空、0、false 关闭，其他非空值从严处理。要求上游交互模式可用。拒绝所有订阅 Print 命令，包括后台 /usage，额度面板可能失去主动刷新。禁用依赖 Print 的手动缓存标记优化，普通交互用 CLI 自己的缓存。需要 Print 才能返回的安全检查报错。每批输入仅一次 Enter，吞键会明确失败。 |
+| STRICT_INTERACTIVE | 关 | 1 开。空、0、false 关闭，其他非空值从严处理。要求上游交互模式可用。拒绝所有订阅 Print 命令（默认含后台 /usage，若需远程或面板主动刷新额度可配合 `ALLOW_USAGE_READ=1` 仅放行只读 `/usage`）。禁用依赖 Print 的手动缓存标记优化，普通交互用 CLI 自己的缓存。需要 Print 才能返回的安全检查报错。每批输入仅一次 Enter，吞键会明确失败。 |
+| ALLOW_USAGE_READ | 关 | 仅 `1`/`true`/`yes`/`on` 开启（其余值从严关闭）。在 `STRICT_INTERACTIVE=1` 下单独放行只读 `claude -p /usage` 额度查询（不发模型请求、0 token、不写缓存、不开启 5h 窗口）；所有对话、预热、探测与降级仍 100% 严禁 Print。 |
 | BLOCK_RECOVERY_REPLAY | 关 | 1 开，严格模式隐含开启。已匹配的运行、保存记录或恢复初始化失败时停止，不自动回填。可单独启用，单独使用仍允许上游模式切换。 |
 | AGENT_SUMMARY | 沿用上游 | 控制子代理进度摘要请求（包括 full 模式 `"Describe your … in 3-5 words"` 与 short 单消息 `"Describe the agent's most recent action in 3-5 words"`）。`block_all`（别名 `block`/`off`/`deny`/`all`）在匹配活会话、分支或占用 `claudeRoom` 之前直接拦截全部进度摘要（返回 400 + `X-Should-Retry: false`，实测官方 Claude Code 2.1.337 TUI 静默吞掉、不报错不中断，仅保持子代理原始描述），彻底消除摘要抢槽、分支新起进程与 1h 缓存写入；`branch_only`（及无法识别的非空值从严）放行活会话/存档/分支复用，仅拦截多轮冷启动；`5m` 允许冷启但强制使用 5m 缓存 TTL；空/`0`/`false`/`default`/`allow` 关闭。 |
 | MAX_HISTORY_BYTES | 未设，无上限 | 可选十进制整数。对带 assistant 历史、需要冷启动的请求，按桥接收到的整个请求体字节数限制，超过才拒绝。0 拒绝所有此类历史，非法值从严拒绝。含工具定义、base64，URL 仅计 URL，无法代表 token 数。不会截断。 |

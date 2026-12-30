@@ -57,6 +57,43 @@ func TestClaudeStrictNoPrint(t *testing.T) {
 	}
 }
 
+func TestClaudeStrictAllowUsageRead(t *testing.T) {
+	t.Setenv(strictEnv, "1")
+	for input, wantAllowed := range map[string]bool{
+		"":      false,
+		"0":     false,
+		"false": false,
+		"typo":  false,
+		"1":     true,
+		"true":  true,
+		"YES":   true,
+		"on":    true,
+	} {
+		t.Setenv("MAGPIE_CLAUDE_ALLOW_USAGE_READ", input)
+		err := allowClaudePrint("usage")
+		if (err == nil) != wantAllowed {
+			t.Fatalf("allowClaudePrint(usage) with MAGPIE_CLAUDE_ALLOW_USAGE_READ=%q: err=%v, wantAllowed=%v", input, err, wantAllowed)
+		}
+	}
+
+	t.Setenv("MAGPIE_CLAUDE_ALLOW_USAGE_READ", "1")
+	if cmd, err := (claudeCLI{path: "claude"}).printCommand(t.Context(), "usage", "-p", "/usage"); err != nil || cmd == nil {
+		t.Fatalf("usage printCommand blocked when allowed: cmd=%v err=%v", cmd, err)
+	}
+	if err := askClaudeOn(t.Context(), claudeCLI{path: "claude"}, "", "haiku"); err == nil {
+		t.Fatal("warm-up/probe Print must stay blocked")
+	}
+	for _, reason := range []string{"", "off", "no-shim", "image", "third-party", "unpasted", "auto-mode", "cache-marks", "warm-up or probe", "unknown"} {
+		if cmd, err := (claudeCLI{path: "claude"}).printCommand(t.Context(), reason, "-p"); err == nil || cmd != nil {
+			t.Fatalf("reason %q must stay blocked: cmd=%v err=%v", reason, cmd, err)
+		}
+	}
+	h := newResumeHarness(t)
+	if code, _, _, _ := askImage(t, h, false, false); code != 400 || len(h.runs()) != 0 {
+		t.Fatalf("chat Print fallback must stay blocked: code=%d runs=%d", code, len(h.runs()))
+	}
+}
+
 func TestClaudeStrictActiveRetry(t *testing.T) {
 	t.Setenv(strictEnv, "1")
 	h := newBusyRetryHarness(t, "interactive")
